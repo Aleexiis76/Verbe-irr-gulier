@@ -201,6 +201,15 @@ class UserRepository:
         st.session_state.db_cache["srs"] = {str(k): asdict(v) for k, v in cards.items()}
         if flush: self.flush_all(username)
 
+    def get_ed_srs_cards(self, username: str) -> Dict[int, SRSCard]:
+        self._ensure_cache(username)
+        return {int(k): SRSCard(**v) for k, v in st.session_state.db_cache.get("ed_srs", {}).items()}
+
+    def save_ed_srs_cards(self, username: str, cards: Dict[int, SRSCard], flush: bool = True) -> None:
+        self._ensure_cache(username)
+        st.session_state.db_cache["ed_srs"] = {str(k): asdict(v) for k, v in cards.items()}
+        if flush: self.flush_all(username)
+
     def update_login_streak(self, username: str) -> int:
         self._ensure_cache(username)
         today = datetime.now().strftime("%Y-%m-%d")
@@ -224,6 +233,7 @@ class UserRepository:
         combined_sess["_failures"] = {str(k): v for k, v in cache.get("failures", {}).items()}
         combined_sess["_streak"] = cache.get("streak", 0)
         combined_sess["_last_login"] = cache.get("last_login", "")
+        combined_sess["_ed_srs"] = cache.get("ed_srs", {})
         self.ws.update(
             range_name=f"C{row_idx}:E{row_idx}",
             values=[[json.dumps(cache.get("errors", [])), json.dumps(combined_sess), json.dumps(cache.get("srs", {}))]]
@@ -502,3 +512,161 @@ class AudioService:
         fp = io.BytesIO()
         tts.write_to_fp(fp)
         return fp.getvalue()
+
+# =====================================================================
+# 4. MODULE PRONONCIATION DES TERMINAISONS -ED
+# =====================================================================
+
+import random as _random
+
+
+@dataclass(frozen=True)
+class EdVerb:
+    id: int
+    word: str
+    sound: str
+    ending: str
+    rule: str
+
+
+@st.cache_resource
+def load_ed_verbs() -> List[EdVerb]:
+    df = pd.read_csv("ed_verbs.csv", sep=";")
+    return [
+        EdVerb(
+            id=int(idx),
+            word=str(row["Word"]).strip(),
+            sound=str(row["Sound"]).strip(),
+            ending=str(row["Ending"]).strip(),
+            rule=str(row["Rule"]).strip()
+        )
+        for idx, row in df.iterrows()
+    ]
+
+
+class EdVerbRepository:
+    def __init__(self):
+        self._verbs = load_ed_verbs()
+
+    def get_all(self) -> List[EdVerb]:
+        return self._verbs
+
+    def get_by_id(self, vid: int) -> EdVerb:
+        return self._verbs[vid]
+
+
+class EdSRSService:
+    LONG_TERM_STEPS = [1, 3, 7, 16, 35, 90]
+    MAX_NEW_PER_DAY = 10
+
+    def __init__(self, ed_repo: EdVerbRepository, user_repo: UserRepository):
+        self.ed_repo = ed_repo
+        self.user_repo = user_repo
+
+    @staticmethod
+    def _pick_balanced_unseen(unseen_verbs: List[EdVerb], quota: int) -> List[int]:
+        buckets = {"/-t/": [], "/-d/": [], "/-id/": []}
+        for v in unseen_verbs:
+            buckets.setdefault(v.sound, []).append(v.id)
+        for b in buckets.values():
+            _random.shuffle(b)
+        picked = []
+        while len(picked) < quota and any(buckets.values()):
+            for sound in ("/-t/", "/-d/", "/-id/"):
+                if buckets[sound] and len(picked) < quota:
+                    picked.append(buckets[sound].pop(0))
+        _random.shuffle(picked)
+        return picked
+
+    def get_daily_summary(self, username: str) -> Tuple[int, int, int, int]:
+        cards = self.user_repo.get_ed_srs_cards(username)
+        now = datetime.now()
+        today_str = now.strftime("%Y-%m-%d")
+
+        introduced_today = sum(1 for c in cards.values() if c.introduced_date == today_str)
+        quota = max(0, self.MAX_NEW_PER_DAY - introduced_today)
+        unseen_count = sum(1 for v in self.ed_repo.get_all() if v.id not in cards)
+        new_available = min(quota, unseen_count)
+
+        due_new = sum(1 for c in cards.values() if c.is_due(now) and c.introduced_date == today_str and c.state == "learning" and c.step == 0)
+        due_reviews = sum(1 for c in cards.values() if c.is_due(now)) - due_new
+        waiting = sum(1 for c in cards.values() if not c.is_due(now) and c.state == "learning")
+        mastered = sum(1 for c in cards.values() if c.state == "review")
+        return (new_available + due_new), due_reviews, waiting, mastered
+
+    def get_daily_queue(self, username: str, force_early: bool = False) -> Tuple[List[SRSCard], int]:
+        cards = self.user_repo.get_ed_srs_cards(username)
+        now = datetime.now()
+        today_str = now.strftime("%Y-%m-%d")
+
+        introduced_today = sum(1 for c in cards.values() if c.introduced_date == today_str)
+        quota = max(0, self.MAX_NEW_PER_DAY - introduced_today)
+
+        if quota > 0:
+            unseen_verbs = [v for v in self.ed_repo.get_all() if v.id not in cards]
+            picked_ids = self._pick_balanced_unseen(unseen_verbs, quota)
+            for idx, vid in enumerate(picked_ids):
+                # Léger décalage en microsecondes pour conserver l'ordre mélangé
+                ts = (now + timedelta(microseconds=idx)).isoformat()
+                cards[vid] = SRSCard(verb_id=vid, state="learning", step=0, interval_days=0, due_timestamp=ts, introduced_date=today_str)
+            if picked_ids:
+                self.user_repo.save_ed_srs_cards(username, cards, flush=True)
+
+        due_now, waiting = [], []
+        for card in cards.values():
+            if card.is_due(now) or (card.state == "learning" and force_early):
+                due_now.append(card)
+            elif card.state == "learning":
+                waiting.append(card)
+
+        due_now.sort(key=lambda c: c.due_timestamp)
+        return due_now, len(waiting)
+
+    def _next_good_interval(self, curr: int) -> int:
+        for s in self.LONG_TERM_STEPS:
+            if s > curr: return s
+        return int(round(curr * 2.2))
+
+    def get_button_labels(self, card: SRSCard) -> Dict[str, str]:
+        if card.state in ("new", "learning"):
+            g_lbl = "+10 min" if card.step == 0 else "+1 j"
+            return {"again": "🔄 À revoir (+1 min)", "hard": "⚠️ Difficile (+5 min)", "good": f"✅ Correct ({g_lbl})", "easy": "⭐ Facile (+4 j)"}
+        curr = max(1, card.interval_days)
+        h_d = max(curr + 1, int(round(curr * 1.2)))
+        g_d = self._next_good_interval(curr)
+        e_d = self._next_good_interval(g_d)
+        return {"again": "🔄 À revoir (+1 min)", "hard": f"⚠️ Difficile (+{h_d} j)", "good": f"✅ Correct (+{g_d} j)", "easy": f"⭐ Facile (+{e_d} j)"}
+
+    def process_rating(self, username: str, verb_id: int, rating: str) -> None:
+        cards = self.user_repo.get_ed_srs_cards(username)
+        card = cards.get(verb_id, SRSCard(verb_id=verb_id, state="learning"))
+        now = datetime.now()
+
+        if card.state in ("new", "learning"):
+            if rating == "again":
+                card.step, card.due_timestamp = 0, (now + timedelta(minutes=1)).isoformat()
+            elif rating == "hard":
+                card.due_timestamp = (now + timedelta(minutes=5)).isoformat()
+            elif rating == "good":
+                if card.step == 0:
+                    card.step, card.due_timestamp = 1, (now + timedelta(minutes=10)).isoformat()
+                else:
+                    card.state, card.interval_days, card.due_timestamp = "review", 1, (now + timedelta(days=1)).isoformat()
+            elif rating == "easy":
+                card.state, card.interval_days, card.due_timestamp = "review", 4, (now + timedelta(days=4)).isoformat()
+        else:
+            curr = max(1, card.interval_days)
+            if rating == "again":
+                card.state, card.step, card.interval_days, card.due_timestamp = "learning", 0, 0, (now + timedelta(minutes=1)).isoformat()
+            elif rating == "hard":
+                card.interval_days = max(curr + 1, int(round(curr * 1.2)))
+                card.due_timestamp = (now + timedelta(days=card.interval_days)).isoformat()
+            elif rating == "good":
+                card.interval_days = self._next_good_interval(curr)
+                card.due_timestamp = (now + timedelta(days=card.interval_days)).isoformat()
+            elif rating == "easy":
+                card.interval_days = self._next_good_interval(self._next_good_interval(curr))
+                card.due_timestamp = (now + timedelta(days=card.interval_days)).isoformat()
+
+        cards[verb_id] = card
+        self.user_repo.save_ed_srs_cards(username, cards, flush=True)
