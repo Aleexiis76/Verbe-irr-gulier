@@ -446,7 +446,7 @@ class AppController:
                 if ok: st.rerun()
 
 
-def _render_ed_tab(self, user: str):
+    def _render_ed_tab(self, user: str):
         st.subheader("Prononciation des terminaisons -ED")
 
         with st.expander("📘 Rappel des 3 règles (astuce des cordes vocales)"):
