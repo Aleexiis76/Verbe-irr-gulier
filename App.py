@@ -4,7 +4,8 @@ import random
 from services import (
     Verb, SRSCard, EvaluationResult,
     VerbRepository, UserRepository,
-    AuthService, EvaluationService, SRSService, AudioService
+    AuthService, EvaluationService, SRSService, AudioService,
+    EdVerbRepository, EdSRSService
 )
 
 st.set_page_config(page_title="TOEIC Verbs", layout="centered")
@@ -20,6 +21,8 @@ class AppController:
         self.evaluator = EvaluationService()
         self.srs = SRSService(self.verb_repo, self.user_repo)
         self.audio = AudioService()
+        self.ed_repo = EdVerbRepository()
+        self.ed_srs = EdSRSService(self.ed_repo, self.user_repo)
         self._init_state()
 
     def _init_state(self):
@@ -30,7 +33,10 @@ class AppController:
             "fc_mode_running": None, "fc_queue": [], "flashcard_revealed": False, "cat_audio_id": None,
             "srs_active": False, "srs_current_card": None, "srs_given_col": None,
             "srs_eval_result": None, "srs_force_early": False,
-            "correction_unlocked": False
+            "correction_unlocked": False,
+            "ed_active": False, "ed_current_card": None,
+            "ed_selected_sound": None, "ed_force_early": False,
+            "ed_cat_audio_id": None
         }
         for k, v in defaults.items():
             if k not in st.session_state:
@@ -110,14 +116,15 @@ class AppController:
             st.session_state.current_user = None
             st.rerun()
 
-        titles = ["🧠 SRS (Anki)", "🎯 S'entraîner", "🗂️ Flashcards", "📊 Statistiques"] + (["🛠️ Admin"] if is_admin else [])
+        titles = ["🧠 SRS (Anki)", "🎯 S'entraîner", "🗂️ Flashcards", "🗣️ Sons -ED", "📊 Statistiques"] + (["🛠️ Admin"] if is_admin else [])
         tabs = st.tabs(titles)
         with tabs[0]: self._render_srs_tab(user)
         with tabs[1]: self._render_training_tab(user)
         with tabs[2]: self._render_flashcards_tab(user)
-        with tabs[3]: self._render_stats_tab(user)
+        with tabs[3]: self._render_ed_tab(user)
+        with tabs[4]: self._render_stats_tab(user)
         if is_admin:
-            with tabs[4]: self._render_admin_tab(user)
+            with tabs[5]: self._render_admin_tab(user)
 
         self._disable_mobile_autocorrect()
 
@@ -437,6 +444,125 @@ class AppController:
             if c2.button(f"🗑️ Supprimer '{sel_u}'", use_container_width=True):
                 ok, msg = self.auth.admin_delete_user(admin_user, sel_u)
                 if ok: st.rerun()
+
+
+def _render_ed_tab(self, user: str):
+        st.subheader("Prononciation des terminaisons -ED")
+
+        with st.expander("📘 Rappel des 3 règles (astuce des cordes vocales)"):
+            st.markdown(
+                "- **`/-t/`** : après une consonne **sourde** (ta gorge ne vibre pas) : `-p, -k, -f, -s, -sh, -ch` *(ex: stopped, worked, watched)*.\n"
+                "- **`/-d/`** : après une **voyelle** ou une consonne **sonore** (ta gorge vibre) : `-b, -g, -v, -z, -dʒ, -m, -n, -l, -r, -y` *(ex: played, called, used)*.\n"
+                "- **`/-id/`** : uniquement après le son **`-t`** ou **`-d`** *(ex: wanted, needed, decided)*."
+            )
+
+        mode = st.radio("Mode :", ["🧠 SRS (Anki)", "📖 Catalogue & Écoute"], horizontal=True, key="ed_mode")
+
+        # --- MODE CATALOGUE & ÉCOUTE LIBRE ---
+        if mode == "📖 Catalogue & Écoute":
+            all_ed = self.ed_repo.get_all()
+            c1, c2 = st.columns(2)
+            sound_f = c1.selectbox("Son :", ["Tous", "/-t/", "/-d/", "/-id/"], key="ed_cat_sound")
+            filtered = [v for v in all_ed if sound_f == "Tous" or v.sound == sound_f]
+
+            endings = sorted(list({v.ending for v in filtered}))
+            end_f = c2.selectbox("Terminaison :", ["Toutes"] + endings, key="ed_cat_end")
+            if end_f != "Toutes":
+                filtered = [v for v in filtered if v.ending == end_f]
+
+            q = st.text_input("🔍 Rechercher un verbe :", key="ed_cat_search").strip().lower()
+            if q:
+                filtered = [v for v in filtered if q in v.word.lower()]
+
+            st.caption(f"Affichage de **{len(filtered)}** verbe(s) :")
+            for v in filtered:
+                with st.container(border=True):
+                    ct, ca = st.columns([5, 1])
+                    ct.markdown(f"**{v.word}** &nbsp; $\\rightarrow$ &nbsp; **`{v.sound}`** &nbsp; *(fin en `{v.ending}`)*")
+                    if ca.button("🔊", key=f"ed_aud_{v.id}"):
+                        st.session_state.ed_cat_audio_id = v.id
+                    if st.session_state.ed_cat_audio_id == v.id:
+                        st.audio(self.audio.get_audio(v.word), format="audio/mp3")
+            return
+
+        # --- MODE SRS (ANKI) ---
+        if not st.session_state.ed_active:
+            new_c, rev_c, wait_c, mast_c = self.ed_srs.get_daily_summary(user)
+            total_ed = len(self.ed_repo.get_all())
+            st.caption(f"10 nouveaux verbes/jour max (équilibrés entre /-t/, /-d/ et /-id/) • Acquis : **{mast_c} / {total_ed}**")
+
+            c1, c2, c3 = st.columns(3)
+            c1.metric("🆕 Nouveaux", new_c)
+            c2.metric("🔄 À revoir", rev_c)
+            c3.metric("⏳ En pause (<10m)", wait_c)
+
+            if st.button("Lancer ma session -ED du jour", type="primary", use_container_width=True, key="ed_start_btn"):
+                st.session_state.update(ed_active=True, ed_current_card=None, ed_selected_sound=None, ed_force_early=False)
+                st.rerun()
+            return
+
+        if st.session_state.ed_current_card is None:
+            due, waiting = self.ed_srs.get_daily_queue(user, force_early=st.session_state.ed_force_early)
+            if not due:
+                st.session_state.ed_force_early = False
+                if waiting > 0:
+                    st.info(f"⏳ **{waiting} verbe(s)** en apprentissage reviennent dans quelques minutes.")
+                    c1, c2 = st.columns(2)
+                    if c1.button("🔄 Actualiser", use_container_width=True, key="ed_refresh_btn"): st.rerun()
+                    if c2.button("⏩ Réviser toute la liste sans attendre", type="primary", use_container_width=True, key="ed_early_btn"):
+                        st.session_state.ed_force_early = True
+                        st.rerun()
+                else:
+                    st.success("🎉 Bravo ! Tu as terminé toutes tes révisions -ED du jour.")
+                if st.button("Fermer la session -ED", use_container_width=True, key="ed_close_done_btn"):
+                    st.session_state.update(ed_active=False, ed_force_early=False)
+                    st.rerun()
+                return
+
+            st.session_state.ed_current_card = due[0]
+            st.session_state.ed_selected_sound = None
+
+        card: SRSCard = st.session_state.ed_current_card
+        v = self.ed_repo.get_by_id(card.verb_id)
+
+        st.markdown(f"## {v.word}")
+        st.caption("Comment se prononce la terminaison **-ed** de ce verbe ?")
+
+        if st.session_state.ed_selected_sound is None:
+            b1, b2, b3 = st.columns(3)
+            if b1.button("/-t/", use_container_width=True, key="ed_ans_t"):
+                st.session_state.ed_selected_sound = "/-t/"
+                st.rerun()
+            if b2.button("/-d/", use_container_width=True, key="ed_ans_d"):
+                st.session_state.ed_selected_sound = "/-d/"
+                st.rerun()
+            if b3.button("/-id/", use_container_width=True, key="ed_ans_id"):
+                st.session_state.ed_selected_sound = "/-id/"
+                st.rerun()
+        else:
+            choice = st.session_state.ed_selected_sound
+            if choice == v.sound:
+                st.success(f"✅ **Exact !** `{v.word}` se prononce **`{v.sound}`**.")
+            else:
+                st.error(f"❌ **Faux** (tu as répondu `{choice}`). `{v.word}` se prononce **`{v.sound}`**.")
+
+            st.info(f"💡 **Explication :** fin en **`{v.ending}`** — {v.rule}")
+            st.audio(self.audio.get_audio(v.word), format="audio/mp3")
+
+            st.markdown("##### Choisis l'intervalle de répétition :")
+            labels = self.ed_srs.get_button_labels(card)
+            r1c1, r1c2 = st.columns(2)
+            r2c1, r2c2 = st.columns(2)
+            for btn_col, key, is_prim in [(r1c1, "again", False), (r1c2, "hard", False), (r2c1, "good", True), (r2c2, "easy", False)]:
+                if btn_col.button(labels[key], type="primary" if is_prim else "secondary", use_container_width=True, key=f"ed_rate_{key}"):
+                    self.ed_srs.process_rating(user, v.id, key)
+                    st.session_state.ed_current_card = None
+                    st.rerun()
+
+        st.write("---")
+        if st.button("Quitter la session -ED", use_container_width=True, key="ed_quit_btn"):
+            st.session_state.update(ed_current_card=None, ed_active=False, ed_force_early=False)
+            st.rerun()
 
 
 if __name__ == "__main__":
