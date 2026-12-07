@@ -134,6 +134,7 @@ class UserRepository:
                     "failures": {int(k): int(v) for k, v in raw_sess.get("_failures", {}).items()},
                     "streak": int(raw_sess.get("_streak", 0)),
                     "last_login": str(raw_sess.get("_last_login", "")),
+                    "ed_srs": raw_sess.get("_ed_srs", {}),
                     "srs": json.loads(row_data.get("srs_json") or "{}")
                 }
             else:
