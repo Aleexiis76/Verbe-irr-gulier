@@ -179,7 +179,9 @@ class AppController:
                     st.session_state.update(srs_active=False, srs_force_early=False)
                     st.rerun()
                 return
-
+            st.session_state.srs_remaining = len(due)
+            if st.session_state.srs_session_total < len(due):
+                st.session_state.srs_session_total = len(due)
             st.session_state.srs_current_card = due[0]
             st.session_state.srs_given_col = random.choice(self.COLS)
             st.session_state.srs_eval_result = None
@@ -189,6 +191,11 @@ class AppController:
         v = self.verb_repo.get_by_id(card.verb_id)
         given_c = st.session_state.srs_given_col
 
+        total_s = max(1, st.session_state.srs_session_total)
+        rem_s = st.session_state.srs_remaining
+        done_s = max(0, total_s - rem_s)
+        st.progress(done_s / total_s, text=f"Progression : {done_s} / {total_s} • {rem_s} verbe(s) restant(s)")
+        
         st.caption(f"Niveau TOEIC : **{v.level}**")
         st.markdown(f"### {given_c} : **{v.get_field(given_c)}**")
         if given_c != "Translation":
