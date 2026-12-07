@@ -36,7 +36,9 @@ class AppController:
             "correction_unlocked": False,
             "ed_active": False, "ed_current_card": None,
             "ed_selected_sound": None, "ed_force_early": False,
-            "ed_cat_audio_id": None
+            "ed_cat_audio_id": None,
+            "srs_session_total": 0, "srs_remaining": 0,
+            "ed_session_total": 0, "ed_remaining": 0
         }
         for k, v in defaults.items():
             if k not in st.session_state:
@@ -155,7 +157,7 @@ class AppController:
             c3.metric("⏳ En pause (<10m)", wait_cnt)
 
             if st.button("Lancer ma session SRS du jour", type="primary", use_container_width=True):
-                st.session_state.update(srs_active=True, srs_current_card=None, srs_eval_result=None, srs_force_early=False)
+                st.session_state.update(srs_active=True, srs_current_card=None, srs_eval_result=None, srs_force_early=False, srs_session_total=0, srs_remaining=0)
                 st.rerun()
             return
 
@@ -169,7 +171,7 @@ class AppController:
                     c1, c2 = st.columns(2)
                     if c1.button("🔄 Actualiser", use_container_width=True): st.rerun()
                     if c2.button("⏩ Réviser toute la liste sans attendre", type="primary", use_container_width=True):
-                        st.session_state.srs_force_early = True
+                        st.session_state.update(srs_force_early=True, srs_session_total=0)
                         st.rerun()
                 else:
                     st.success("🎉 Bravo ! Tu as terminé toutes tes révisions SRS du jour.")
