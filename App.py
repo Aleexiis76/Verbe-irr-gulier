@@ -519,21 +519,30 @@ class AppController:
                     c1, c2 = st.columns(2)
                     if c1.button("🔄 Actualiser", use_container_width=True, key="ed_refresh_btn"): st.rerun()
                     if c2.button("⏩ Réviser toute la liste sans attendre", type="primary", use_container_width=True, key="ed_early_btn"):
-                        st.session_state.ed_force_early = True
+                        st.session_state.update(ed_force_early=True, ed_session_total=0)
                         st.rerun()
                 else:
                     st.success("🎉 Bravo ! Tu as terminé toutes tes révisions -ED du jour.")
                 if st.button("Fermer la session -ED", use_container_width=True, key="ed_close_done_btn"):
-                    st.session_state.update(ed_active=False, ed_force_early=False)
+                    st.session_state.update(ed_active=True, ed_current_card=None, ed_selected_sound=None, ed_force_early=False, ed_session_total=0, ed_remaining=0)
                     st.rerun()
                 return
 
+            st.session_state.ed_remaining = len(due)
+            if st.session_state.ed_session_total < len(due):
+                st.session_state.ed_session_total = len(due)
+                
             st.session_state.ed_current_card = due[0]
             st.session_state.ed_selected_sound = None
 
         card: SRSCard = st.session_state.ed_current_card
         v = self.ed_repo.get_by_id(card.verb_id)
 
+        total_e = max(1, st.session_state.ed_session_total)
+        rem_e = st.session_state.ed_remaining
+        done_e = max(0, total_e - rem_e)
+        st.progress(done_e / total_e, text=f"Progression : {done_e} / {total_e} • {rem_e} verbe(s) restant(s)")
+        
         st.markdown(f"## {v.word}")
         st.caption("Comment se prononce la terminaison **-ed** de ce verbe ?")
 
